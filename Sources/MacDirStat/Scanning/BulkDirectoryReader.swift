@@ -21,9 +21,9 @@ enum BulkDirectoryBatch {
 }
 
 struct BulkDirectoryReader {
-    // Most folders have few entries. Avoid a large zeroed allocation per folder;
-    // dense directories are read in multiple batches from the same descriptor.
-    private var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+    // Workers reuse one 128 KiB buffer across directories to minimize both
+    // heap allocations and getattrlistbulk syscall count on wide directories.
+    private var buffer = [UInt8](repeating: 0, count: 128 * 1024)
     private var attributes: attrlist
     private var started = false
 
@@ -34,9 +34,13 @@ struct BulkDirectoryReader {
                                 UInt32(ATTR_CMN_DEVID), UInt32(ATTR_CMN_OBJTYPE), UInt32(ATTR_CMN_MODTIME),
                                 UInt32(ATTR_CMN_FLAGS), UInt32(ATTR_CMN_FILEID)]
         attributes.commonattr = common.reduce(0, |)
-        attributes.fileattr = UInt32(ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH)
+        attributes.fileattr = UInt32(ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH)
         // With FSOPT_ATTR_CMN_EXTENDED, forkattr selects extended common attributes.
         attributes.forkattr = UInt32(ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_CLONE_REFCNT)
+    }
+
+    mutating func reset() {
+        started = false
     }
 
     mutating func next(fd: Int32) throws -> BulkDirectoryBatch {
@@ -64,9 +68,12 @@ struct BulkDirectoryReader {
                 let length = Int(bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
                 guard length >= 4, length <= bytes.count - offset else { throw BulkMetadataError.malformed }
                 let record = UnsafeRawBufferPointer(rebasing: bytes[offset..<(offset + length)])
-                if let entry = try decodeBulkDirectoryEntry(record, fd: fd) {
+                switch try decodeBulkDirectoryRecord(record, fd: fd) {
+                case .entry(let entry):
                     entries.append(entry)
-                } else {
+                case .ignored:
+                    break
+                case .unavailable:
                     unavailable += 1
                 }
                 offset += length
@@ -80,9 +87,38 @@ enum BulkMetadataError: Error {
     case malformed
 }
 
+enum DecodedBulkEntry {
+    case entry(BulkDirectoryEntry)
+    case ignored
+    case unavailable
+}
+
+func decodeBulkDirectoryEntry(_ record: UnsafeRawBufferPointer, fd: Int32) throws -> BulkDirectoryEntry? {
+    switch try decodeBulkDirectoryRecord(record, fd: fd) {
+    case .entry(let entry): return entry
+    case .ignored, .unavailable: return nil
+    }
+}
+
+private let bulkRequiredCommonAttrs: UInt32 =
+    UInt32(ATTR_CMN_DEVID) |
+    UInt32(ATTR_CMN_OBJTYPE) |
+    UInt32(ATTR_CMN_MODTIME) |
+    UInt32(ATTR_CMN_FLAGS) |
+    UInt32(ATTR_CMN_FILEID)
+
+private let bulkRequiredFileAttrs: UInt32 =
+    UInt32(ATTR_FILE_LINKCOUNT) |
+    UInt32(ATTR_FILE_ALLOCSIZE) |
+    UInt32(ATTR_FILE_DATALENGTH)
+
+private let bulkCloneAttrs: UInt32 =
+    UInt32(ATTR_CMNEXT_CLONEID) |
+    UInt32(ATTR_CMNEXT_CLONE_REFCNT)
+
 // getattrlist buffers pack fields on four-byte boundaries, including 64-bit
 // integers and timespec. Swift struct layout cannot safely describe this ABI.
-func decodeBulkDirectoryEntry(_ record: UnsafeRawBufferPointer, fd: Int32) throws -> BulkDirectoryEntry? {
+func decodeBulkDirectoryRecord(_ record: UnsafeRawBufferPointer, fd: Int32) throws -> DecodedBulkEntry {
     var offset = 4
     func read<T>(_ type: T.Type) throws -> T {
         guard offset <= record.count - MemoryLayout<T>.size else { throw BulkMetadataError.malformed }
@@ -93,7 +129,7 @@ func decodeBulkDirectoryEntry(_ record: UnsafeRawBufferPointer, fd: Int32) throw
     let error = try read(UInt32.self)
     let nameOffset = offset
     let nameReference = try read(attrreference_t.self)
-    guard returned.commonattr & UInt32(ATTR_CMN_NAME) != 0 else { return nil }
+    guard returned.commonattr & UInt32(ATTR_CMN_NAME) != 0 else { return .unavailable }
     let start = nameOffset + Int(nameReference.attr_dataoffset)
     let length = Int(nameReference.attr_length)
     guard start >= offset, length > 0, start <= record.count,
@@ -103,7 +139,7 @@ func decodeBulkDirectoryEntry(_ record: UnsafeRawBufferPointer, fd: Int32) throw
     let name = record.baseAddress!.advanced(by: start).assumingMemoryBound(to: CChar.self)
     // Failed entries may contain only an error and name. Never read placeholder
     // fields as valid metadata, or report inaccessible bytes as a zero-sized file.
-    if error != 0 { return nil }
+    if error != 0 { return .unavailable }
     let device = try read(dev_t.self)
     let objectType = try read(fsobj_type_t.self)
     let modified = try read(timespec.self)
@@ -111,13 +147,10 @@ func decodeBulkDirectoryEntry(_ record: UnsafeRawBufferPointer, fd: Int32) throw
     let inode = try read(UInt64.self)
     guard start >= offset else { throw BulkMetadataError.malformed }
     var metadata = Darwin.stat()
-    let requiredFields: [UInt32] = [UInt32(ATTR_CMN_DEVID), UInt32(ATTR_CMN_OBJTYPE), UInt32(ATTR_CMN_MODTIME),
-                                    UInt32(ATTR_CMN_FLAGS), UInt32(ATTR_CMN_FILEID)]
-    let required = requiredFields.reduce(0, |)
-    let fileRequired = UInt32(ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH)
     if objectType == VREG.rawValue,
-       returned.commonattr & required == required,
-       returned.fileattr & fileRequired == fileRequired {
+       returned.commonattr & bulkRequiredCommonAttrs == bulkRequiredCommonAttrs,
+       returned.fileattr & bulkRequiredFileAttrs == bulkRequiredFileAttrs {
+        let linkCount = try read(UInt32.self)
         let allocated = try read(off_t.self)
         let logical = try read(off_t.self)
         guard start >= offset, allocated >= 0, allocated % 512 == 0, logical >= 0 else {
@@ -126,6 +159,7 @@ func decodeBulkDirectoryEntry(_ record: UnsafeRawBufferPointer, fd: Int32) throw
         metadata.st_mode = mode_t(S_IFREG)
         metadata.st_dev = device
         metadata.st_ino = ino_t(inode)
+        metadata.st_nlink = nlink_t(clamping: linkCount)
         metadata.st_mtimespec = modified
         metadata.st_flags = flags
         metadata.st_blocks = allocated / 512
@@ -135,14 +169,18 @@ func decodeBulkDirectoryEntry(_ record: UnsafeRawBufferPointer, fd: Int32) throw
         let cloneID = try read(UInt64.self)
         let cloneCount = try read(UInt32.self)
         guard start >= offset else { throw BulkMetadataError.malformed }
-        let cloneFields = UInt32(ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_CLONE_REFCNT)
-        if returned.forkattr & cloneFields == cloneFields, cloneCount > 1 {
-            return BulkDirectoryEntry(name: String(cString: name), metadata: metadata, cloneID: cloneID)
+        if returned.forkattr & bulkCloneAttrs == bulkCloneAttrs, cloneCount > 1 {
+            return .entry(BulkDirectoryEntry(name: String(cString: name), metadata: metadata, cloneID: cloneID))
         }
-    } else {
+        return .entry(BulkDirectoryEntry(name: String(cString: name), metadata: metadata))
+    } else if objectType == VDIR.rawValue || objectType == VREG.rawValue || (returned.commonattr & UInt32(ATTR_CMN_OBJTYPE) == 0) {
         // Directory attributes describe the underlying mount/firmlink, not its
         // target. fstatat preserves stat's volume, inode and directory-size rules.
-        guard fstatat(fd, name, &metadata, AT_SYMLINK_NOFOLLOW) == 0 else { return nil }
+        guard fstatat(fd, name, &metadata, AT_SYMLINK_NOFOLLOW) == 0 else { return .unavailable }
+        return .entry(BulkDirectoryEntry(name: String(cString: name), metadata: metadata))
+    } else {
+        // Non-directory, non-regular entries (symlinks, FIFOs, sockets, devices)
+        // are ignored by the scanner; skip fstatat and String allocation.
+        return .ignored
     }
-    return BulkDirectoryEntry(name: String(cString: name), metadata: metadata)
 }

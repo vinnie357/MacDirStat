@@ -19,8 +19,11 @@ private struct Fixture {
     }
 }
 
-private func completedScan(_ path: String, limit: Int = 4,
-                           mode: DirectoryEnumerationMode = .automatic) async throws -> (FileNode, Int64) {
+private func completedScan(
+    _ path: String,
+    limit: Int = max(8, ProcessInfo.processInfo.activeProcessorCount),
+    mode: DirectoryEnumerationMode = .automatic
+) async throws -> (FileNode, Int64) {
     var root: FileNode?
     var progressBytes: Int64 = -1
     for await event in FileScanner(rootPath: path, maximumConcurrentDirectories: limit, enumerationMode: mode).scan() {
@@ -350,4 +353,91 @@ func localIntegrationScan() async throws {
     // Logical size still reports every copy in full.
     #expect(fileBytes(root, \.ownSize) == 10 * 1_048_576)
     #expect(bytes == root.totalAllocatedSize)
+}
+
+@Test func bulkReaderPopulatesLinkCountSkipsSymlinksAndSupportsReuse() throws {
+    let fixture = try Fixture()
+    defer { fixture.remove() }
+    let file = fixture.root.appendingPathComponent("single.txt")
+    try Data(repeating: 0x41, count: 4096).write(to: file)
+    let linked = fixture.root.appendingPathComponent("linked-a.txt")
+    try Data(repeating: 0x42, count: 4096).write(to: linked)
+    #expect(link(linked.path, fixture.root.appendingPathComponent("linked-b.txt").path) == 0)
+    let sub = fixture.root.appendingPathComponent("subdir")
+    try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: false)
+    #expect(symlink(file.path, fixture.root.appendingPathComponent("sym").path) == 0)
+    #expect(mkfifo(fixture.root.appendingPathComponent("fifo").path, 0o600) == 0)
+
+    try withoutDatalessMaterialization {
+        var reader = BulkDirectoryReader()
+        for _ in 0..<2 {
+            reader.reset()
+            let fd = open(fixture.root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            #expect(fd >= 0)
+            defer { close(fd) }
+            guard case .entries(let entries, let unavailable) = try reader.next(fd: fd) else {
+                Issue.record("Expected bulk entries")
+                return
+            }
+            #expect(unavailable == 0)
+            let names = Set(entries.map(\.name))
+            #expect(names == ["single.txt", "linked-a.txt", "linked-b.txt", "subdir"])
+            let singleEntry = try #require(entries.first { $0.name == "single.txt" })
+            #expect(singleEntry.metadata.st_nlink == 1)
+            let linkedEntry = try #require(entries.first { $0.name == "linked-a.txt" })
+            #expect(linkedEntry.metadata.st_nlink == 2)
+        }
+    }
+}
+
+@Test func hardLinksAcrossSubdirectoriesAreCountedOnceAlongsideSingleLinkFiles() async throws {
+    let fixture = try Fixture()
+    defer { fixture.remove() }
+    let dirA = fixture.root.appendingPathComponent("dirA")
+    let dirB = fixture.root.appendingPathComponent("dirB")
+    try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: false)
+    try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: false)
+
+    let sharedA = dirA.appendingPathComponent("shared.bin")
+    let sharedB = dirB.appendingPathComponent("shared.bin")
+    try Data(repeating: 0x55, count: 32_768).write(to: sharedA)
+    #expect(link(sharedA.path, sharedB.path) == 0)
+    try Data(repeating: 0x11, count: 8_192).write(to: dirA.appendingPathComponent("uniqueA.bin"))
+    try Data(repeating: 0x22, count: 8_192).write(to: dirB.appendingPathComponent("uniqueB.bin"))
+
+    let (bulk, bulkBytes) = try await completedScan(fixture.root.path, limit: 8, mode: .automatic)
+    let (posix, posixBytes) = try await completedScan(fixture.root.path, limit: 8, mode: .posix)
+    #expect(bulk.fileCount == 3)
+    #expect(posix.fileCount == 3)
+    #expect(bulk.totalSize == posix.totalSize)
+    #expect(bulk.totalSize >= 49_152 && bulk.totalSize < 49_152 + 4_096)
+    #expect(bulk.totalAllocatedSize == posix.totalAllocatedSize)
+    #expect(bulkBytes == bulk.totalAllocatedSize)
+    #expect(posixBytes == posix.totalAllocatedSize)
+}
+
+@Test func fastExtensionCategorizationHandlesCaseDotfilesUnicodeAndDirectories() {
+    var regStat = Darwin.stat()
+    regStat.st_mode = mode_t(S_IFREG | 0o644)
+    regStat.st_ino = 10
+
+    #expect(FileNode(name: "Photo.HEIC", metadata: regStat).category == .images)
+    #expect(FileNode(name: "Archive.TAR.GZ", metadata: regStat).category == .archives)
+    #expect(FileNode(name: "Main.SWIFT", metadata: regStat).category == .code)
+    #expect(FileNode(name: ".gitignore", metadata: regStat).category == .code)
+    #expect(FileNode(name: "ø-📦-1.TXT", metadata: regStat).category == .documents)
+    #expect(FileNode(name: "noext", metadata: regStat).category == .other)
+    #expect(FileNode(name: "trailing.", metadata: regStat).category == .other)
+    #expect(FileNode(name: "file.verylongunknownextension123", metadata: regStat).category == .other)
+
+    var dirStat = Darwin.stat()
+    dirStat.st_mode = mode_t(S_IFDIR | 0o755)
+    dirStat.st_ino = 11
+    #expect(FileNode(name: "Bundle.app", metadata: dirStat).category == .other)
+}
+
+@Test func scanProgressElapsedFormatting() {
+    #expect(ScanProgressView.formatElapsed(0.42) == "0.4s elapsed")
+    #expect(ScanProgressView.formatElapsed(12.34) == "12.3s elapsed")
+    #expect(ScanProgressView.formatElapsed(75.2) == "1m 15.2s elapsed")
 }

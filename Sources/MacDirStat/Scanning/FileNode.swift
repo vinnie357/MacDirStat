@@ -63,14 +63,13 @@ final class FileNode: Identifiable, @unchecked Sendable {
 
     convenience init(name: String, metadata: Darwin.stat) {
         let isDirectory = metadata.st_mode & S_IFMT == S_IFDIR
-        let ext = name.lastIndex(of: ".").map { String(name[name.index(after: $0)...]) } ?? ""
         self.init(
             inode: UInt64(metadata.st_ino),
             name: name,
             isDirectory: isDirectory,
             ownSize: Int64(metadata.st_size),
             allocatedSize: Int64(metadata.st_blocks) * 512,
-            category: isDirectory ? .other : FileExtensionMap.category(for: ext),
+            category: isDirectory ? .other : fastCategory(forFileName: name),
             modificationDate: Date(timeIntervalSince1970: TimeInterval(metadata.st_mtimespec.tv_sec)),
             isDataless: metadata.st_flags & UInt32(SF_DATALESS) != 0
         )
@@ -112,7 +111,9 @@ final class FileNode: Identifiable, @unchecked Sendable {
     }
 
     func sortChildrenBySize(metric: SizeMetric = .allocatedSize) {
-        children.sort { $0.size(for: metric) > $1.size(for: metric) }
+        if children.count > 1 {
+            children.sort { $0.size(for: metric) > $1.size(for: metric) }
+        }
         for child in children where child.isDirectory {
             child.sortChildrenBySize(metric: metric)
         }
@@ -145,4 +146,37 @@ final class FileNode: Identifiable, @unchecked Sendable {
     var directoryChildren: [FileNode] {
         children.filter(\.isDirectory)
     }
+}
+
+private func fastCategory(forFileName name: String) -> FileCategory {
+    let utf8 = name.utf8
+    guard !utf8.isEmpty else { return .other }
+    var cursor = utf8.endIndex
+    var count = 0
+    let maxExtensionBytes = 15
+    var lowerBytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                     UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) =
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+    while cursor > utf8.startIndex {
+        utf8.formIndex(before: &cursor)
+        let byte = utf8[cursor]
+        if byte == 0x2E {
+            guard count > 0 else { return .other }
+            return withUnsafeBytes(of: &lowerBytes) { raw in
+                let slice = UnsafeRawBufferPointer(rebasing: raw[(maxExtensionBytes - count)..<maxExtensionBytes])
+                let ext = String(decoding: slice, as: UTF8.self)
+                return FileExtensionMap.category(for: ext)
+            }
+        }
+        guard count < maxExtensionBytes, byte < 0x80 else {
+            return .other
+        }
+        let lower = (byte >= 0x41 && byte <= 0x5A) ? (byte &+ 32) : byte
+        withUnsafeMutableBytes(of: &lowerBytes) { raw in
+            raw[maxExtensionBytes - 1 - count] = lower
+        }
+        count += 1
+    }
+    return .other
 }
