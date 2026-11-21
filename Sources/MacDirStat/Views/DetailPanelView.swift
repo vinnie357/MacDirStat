@@ -1,8 +1,11 @@
+import MacDirStatProviders
 import SwiftUI
 
 struct DetailPanelView: View {
     let node: FileNode
     let sizeMetric: SizeMetric
+    var cacheKind: DevCacheKind? = nil
+    var onRequestTrash: ((FileNode) -> Void)? = nil
 
     var body: some View {
         // A List, not a ScrollView: on macOS 27, binaries that record SDK 15 (local SwiftPM builds)
@@ -13,12 +16,19 @@ struct DetailPanelView: View {
                 HStack(spacing: 10) {
                     Image(systemName: node.isDirectory ? "folder.fill" : node.category.sfSymbol)
                         .font(.title2)
-                        .foregroundStyle(node.category.color)
+                        .foregroundStyle(cacheKind.map { Color(hex: $0.badgeColorHex) } ?? node.category.color)
 
-                    VStack(alignment: .leading) {
-                        Text(node.name)
-                            .font(.headline)
-                            .lineLimit(2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(node.name)
+                                .font(.headline)
+                                .lineLimit(2)
+
+                            if let cacheKind {
+                                DevCacheBadge(kind: cacheKind)
+                            }
+                        }
+
                         Text(node.path)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -90,6 +100,7 @@ struct DetailPanelView: View {
 
                     // Legend
                     ForEach(breakdown, id: \.category) { item in
+                        let pct = Double(item.size) / Double(total) * 100
                         HStack(spacing: 8) {
                             Circle()
                                 .fill(item.category.color)
@@ -99,8 +110,13 @@ struct DetailPanelView: View {
                                 .foregroundStyle(.secondary)
                             Text(item.category.displayName)
                             Spacer()
+                            Text(String(format: "%.1f%%", pct))
+                                .monospacedDigit()
+                                .foregroundStyle(.tertiary)
                             Text(ByteFormatter.string(from: item.size))
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
+                                .frame(minWidth: 64, alignment: .trailing)
                         }
                         .font(.caption)
                     }
@@ -109,20 +125,32 @@ struct DetailPanelView: View {
                 Divider()
 
                 // Actions
-                Button {
-                    NSWorkspace.shared.selectFile(node.path, inFileViewerRootedAtPath: "")
-                } label: {
-                    Label("Reveal in Finder", systemImage: "arrow.right.circle")
-                }
-                .buttonStyle(.bordered)
+                HStack(spacing: 8) {
+                    Button {
+                        NSWorkspace.shared.selectFile(node.path, inFileViewerRootedAtPath: "")
+                    } label: {
+                        Label("Reveal in Finder", systemImage: "arrow.right.circle")
+                    }
+                    .buttonStyle(.bordered)
 
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(node.path, forType: .string)
-                } label: {
-                    Label("Copy Path", systemImage: "doc.on.doc")
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(node.path, forType: .string)
+                    } label: {
+                        Label("Copy Path", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+
+                    if let onRequestTrash {
+                        Button(role: .destructive) {
+                            onRequestTrash(node)
+                        } label: {
+                            Label("Move to Trash…", systemImage: "trash")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                    }
                 }
-                .buttonStyle(.bordered)
             }
             .padding(.vertical, 8)
             .padding(.horizontal, 8) // With the List's own 8 pt inset, keeps the 16 pt side margins.

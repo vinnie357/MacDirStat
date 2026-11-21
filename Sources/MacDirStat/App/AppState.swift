@@ -1,3 +1,5 @@
+import Foundation
+import MacDirStatProviders
 import SwiftUI
 
 enum ScanStatus: Equatable {
@@ -23,6 +25,47 @@ enum SizeMetric: String, CaseIterable, Sendable {
     case allocatedSize = "Allocated Size"
 }
 
+enum WorkspaceTab: String, CaseIterable, Identifiable, Sendable {
+    case diskMap = "Disk Map"
+    case containersAndVMs = "Containers & VMs"
+    case devCaches = "Dev Caches & Worktrees"
+
+    var id: String { rawValue }
+
+    var sfSymbol: String {
+        switch self {
+        case .diskMap: "square.grid.2x2"
+        case .containersAndVMs: "shippingbox"
+        case .devCaches: "hammer"
+        }
+    }
+}
+
+enum DiskMapLayout: String, CaseIterable, Identifiable, Sendable {
+    case winDirStat = "WinDirStat"
+    case sidebar = "Sidebar"
+
+    var id: String { rawValue }
+
+    var sfSymbol: String {
+        switch self {
+        case .winDirStat: "rectangle.split.2x1"
+        case .sidebar: "sidebar.left"
+        }
+    }
+}
+
+struct PendingTrashRequest: Identifiable {
+    let id = UUID()
+    let title: String
+    let path: String?
+    let allocatedBytes: Int64
+    let apparentBytes: Int64
+    let action: CleanupAction
+    let detail: String
+    let sourceNode: FileNode?
+}
+
 @Observable
 @MainActor
 final class AppState {
@@ -33,6 +76,21 @@ final class AppState {
     var breadcrumbs: [FileNode] = []
     var sizeMetric: SizeMetric = .allocatedSize
     var showInspector: Bool = true
+    var activeTab: WorkspaceTab = .diskMap
+    var diskMapLayout: DiskMapLayout = .winDirStat
+    var treeRevision: Int = 0
+
+    // Provider and APFS volume state
+    var volumeInfo: MacDirStatProviders.VolumeInfo?
+    var providerReports: [ProviderReport] = []
+    var isLoadingProviders: Bool = false
+    var providerLastUpdated: Date?
+
+    // Confirmed cleanup / trash state
+    var pendingTrashRequest: PendingTrashRequest?
+    var isExecutingCleanup: Bool = false
+    var cleanupErrorMessage: String?
+    var cleanupNoticeMessage: String?
 
     var isScanning: Bool {
         if case .scanning = scanStatus { return true }
@@ -74,6 +132,7 @@ final class AppState {
         treemapRoot = root
         selectedNode = root
         scanStatus = .completed
+        treeRevision &+= 1
         rebuildBreadcrumbs()
     }
 
@@ -83,6 +142,69 @@ final class AppState {
         treemapRoot = nil
         selectedNode = nil
         breadcrumbs = []
+    }
+
+    func requestTrash(for node: FileNode) {
+        cleanupErrorMessage = nil
+        pendingTrashRequest = PendingTrashRequest(
+            title: "Move \(node.isDirectory ? "Folder" : "File") to Trash?",
+            path: node.path,
+            allocatedBytes: node.totalAllocatedSize,
+            apparentBytes: node.totalSize,
+            action: .trashPath(node.path),
+            detail: "Moves the selected item to your macOS Trash so it can be recovered if needed.",
+            sourceNode: node
+        )
+    }
+
+    func requestCleanup(for item: StorageItem) {
+        guard let action = item.cleanupAction else { return }
+        cleanupErrorMessage = nil
+        let path: String? = if case .trashPath(let targetPath) = action { targetPath } else { nil }
+        pendingTrashRequest = PendingTrashRequest(
+            title: path != nil ? "Move Item to Trash?" : "Run Cleanup Command?",
+            path: path,
+            allocatedBytes: item.allocatedBytes,
+            apparentBytes: item.apparentBytes,
+            action: action,
+            detail: item.detail,
+            sourceNode: nil
+        )
+    }
+
+    func removeNodeAfterTrash(_ node: FileNode) {
+        guard let root = rootNode else { return }
+        if node === root {
+            reset()
+            return
+        }
+        guard let parent = node.parent else { return }
+        parent.children.removeAll { $0 === node }
+        node.parent = nil
+        root.computeAggregates()
+        root.sortChildrenBySize(metric: sizeMetric)
+
+        if treemapRoot === node || !isDescendant(treemapRoot, of: root) {
+            treemapRoot = parent
+        }
+        if selectedNode === node || !isDescendant(selectedNode, of: root) {
+            selectedNode = parent
+        }
+        treeRevision &+= 1
+        rebuildBreadcrumbs()
+    }
+
+    func report(for kind: ProviderKind) -> ProviderReport? {
+        providerReports.first { $0.provider == kind }
+    }
+
+    private func isDescendant(_ candidate: FileNode?, of ancestor: FileNode) -> Bool {
+        var cursor = candidate
+        while let current = cursor {
+            if current === ancestor { return true }
+            cursor = current.parent
+        }
+        return false
     }
 
     private func rebuildBreadcrumbs() {
