@@ -1,5 +1,6 @@
 # Swift / SPM
 .build/
+build/
 .swiftpm/
 
 # Xcode
@@ -18,5 +19,7 @@ DerivedData/
 # macOS
 .DS_Store
 
-# Claude Code
+# Worktrees & logs
+.worktrees/
 .claude/
+*.log

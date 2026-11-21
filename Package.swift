@@ -7,9 +7,22 @@ let package = Package(
     platforms: [
         .macOS(.v15)
     ],
+    products: [
+        .library(name: "MacDirStatProviders", targets: ["MacDirStatProviders"]),
+        .executable(name: "MacDirStat", targets: ["MacDirStat"]),
+        .executable(name: "mac-dirstat-cli", targets: ["MacDirStatCLI"]),
+    ],
     targets: [
+        .target(
+            name: "MacDirStatProviders",
+            path: "Sources/MacDirStatProviders",
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
+        ),
         .executableTarget(
             name: "MacDirStat",
+            dependencies: ["MacDirStatProviders"],
             path: "Sources/MacDirStat",
             resources: [
                 .copy("AppIcon.icns")
@@ -18,6 +31,20 @@ let package = Package(
                 .swiftLanguageMode(.v6)
             ]
         ),
-        .testTarget(name: "MacDirStatTests", dependencies: ["MacDirStat"])
+        .executableTarget(
+            name: "MacDirStatCLI",
+            dependencies: ["MacDirStatProviders"],
+            path: "Sources/MacDirStatCLI",
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
+        ),
+        .testTarget(
+            name: "MacDirStatTests",
+            dependencies: ["MacDirStat", "MacDirStatProviders"],
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
+        )
     ]
 )

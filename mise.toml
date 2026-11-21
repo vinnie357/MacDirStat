@@ -1,0 +1,48 @@
+[tools]
+gitleaks = "8.30.1"
+
+[tasks.check]
+description = "Fail on commit attribution, foreign authors above upstream/main or leaked secrets"
+run = '''
+#!/usr/bin/env bash
+set -uo pipefail
+log=".build/check.log"; mkdir -p .build; : > "$log"
+fail() { echo "FAIL check: $1"; exit 1; }
+base="35bc2a732a7d7973c61614b141a8bc24a948653e"
+if git rev-parse --verify -q "$base" >/dev/null 2>&1; then
+  range="$base..HEAD"
+else
+  range="HEAD"
+fi
+if [ -n "$(git rev-list "$range" 2>/dev/null)" ]; then
+  if git log "$range" --format='%B' | grep -inE 'co-authored-by|generated with|signed-off-by: .*(bot|agent)|🤖' >>"$log"; then
+    fail "attribution in commit messages (see $log)"
+  fi
+  if git log "$range" --format='%an <%ae>|%cn <%ce>' | tr '|' '\n' | sort -u | grep -v '^Vinnie Mazza <vinnie.mazza@gmail.com>$' >>"$log"; then
+    fail "foreign author or committer above upstream (see $log)"
+  fi
+fi
+if ! { git diff --cached; git diff; } | gitleaks stdin --no-banner --redact >>"$log" 2>&1; then
+  fail "gitleaks found secrets in uncommitted changes (see $log)"
+fi
+echo "PASS check"
+'''
+
+[tasks.build]
+description = "Build every target"
+depends = ["check"]
+run = "swift build"
+
+[tasks.test]
+description = "Run the unit tests"
+depends = ["build"]
+run = "swift test"
+
+[tasks.ci]
+description = "Run every gate"
+depends = ["test", "build"]
+run = "echo PASS ci"
+
+[tasks.bundle]
+description = "Build .build/MacDirStat.app via ./scripts/build-app.sh"
+run = "./scripts/build-app.sh"
