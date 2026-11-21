@@ -39,7 +39,9 @@ public struct ProcessCommandRunner: CommandRunning {
             throw CommandError.executableNotFound(executable)
         }
         return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+            // Use dedicated OS threads rather than nested DispatchQueue.global blocks so high
+            // concurrency (>64 simultaneous subprocesses) can never starve the GCD thread pool.
+            Thread.detachNewThread {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: path)
                 process.arguments = arguments
@@ -55,16 +57,14 @@ public struct ProcessCommandRunner: CommandRunning {
                     continuation.resume(throwing: CommandError.launchFailed(executable, reason: error.localizedDescription))
                     return
                 }
-                // Drain stderr concurrently so a full pipe cannot deadlock the child.
                 let errBox = DataBox()
-                let group = DispatchGroup()
-                group.enter()
-                DispatchQueue.global(qos: .userInitiated).async {
+                let errDone = DispatchSemaphore(value: 0)
+                Thread.detachNewThread {
                     errBox.data = err.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
+                    errDone.signal()
                 }
                 let outData = out.fileHandleForReading.readDataToEndOfFile()
-                group.wait()
+                errDone.wait()
                 process.waitUntilExit()
                 continuation.resume(returning: CommandResult(
                     exitCode: process.terminationStatus,

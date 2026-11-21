@@ -122,23 +122,28 @@ public struct DevCacheProvider: StorageProviding, Sendable {
             }
         }
 
-        var items: [StorageItem] = []
-        for match in discovered {
-            let sizes = DiskSizing.size(of: match.url, fileManager: fm)
-            guard sizes.allocatedBytes >= minBytes else { continue }
-            let isSafe = match.kind != .claudeScratchpad
-            items.append(StorageItem(
-                id: match.url.path,
-                provider: .devCaches,
-                name: match.url.path,
-                detail: "\(match.kind.label) • \(sizes.fileCount) files",
-                allocatedBytes: sizes.allocatedBytes,
-                apparentBytes: sizes.apparentBytes,
-                reclaimableBytes: isSafe ? sizes.allocatedBytes : 0,
-                isActive: !isSafe,
-                isSafeToClean: isSafe,
-                cleanupAction: isSafe ? .trashPath(match.url.path) : nil
-            ))
+        let minBytes = self.minBytes
+        var items: [StorageItem] = await withTaskGroup(of: StorageItem?.self) { group in
+            var iterator = discovered.makeIterator()
+            let maxConcurrency = 8
+            for _ in 0..<maxConcurrency {
+                guard let match = iterator.next() else { break }
+                group.addTask {
+                    Self.buildCacheItem(match: match, minBytes: minBytes)
+                }
+            }
+            var collected: [StorageItem] = []
+            while let result = await group.next() {
+                if let item = result {
+                    collected.append(item)
+                }
+                if let match = iterator.next() {
+                    group.addTask {
+                        Self.buildCacheItem(match: match, minBytes: minBytes)
+                    }
+                }
+            }
+            return collected
         }
 
         items.sort {
@@ -158,6 +163,24 @@ public struct DevCacheProvider: StorageProviding, Sendable {
             reclaimableBytes: reclaimableBytes,
             items: items,
             isAvailable: true
+        )
+    }
+
+    private static func buildCacheItem(match: (url: URL, kind: DevCacheKind), minBytes: Int64) -> StorageItem? {
+        let sizes = DiskSizing.size(of: match.url)
+        guard sizes.allocatedBytes >= minBytes else { return nil }
+        let isSafe = match.kind != .claudeScratchpad
+        return StorageItem(
+            id: match.url.path,
+            provider: .devCaches,
+            name: match.url.path,
+            detail: "\(match.kind.label) • \(sizes.fileCount) files",
+            allocatedBytes: sizes.allocatedBytes,
+            apparentBytes: sizes.apparentBytes,
+            reclaimableBytes: isSafe ? sizes.allocatedBytes : 0,
+            isActive: !isSafe,
+            isSafeToClean: isSafe,
+            cleanupAction: isSafe ? .trashPath(match.url.path) : nil
         )
     }
 
@@ -278,14 +301,22 @@ public struct GitWorktreeProvider: StorageProviding, Sendable {
         }
 
         let items: [StorageItem] = await withTaskGroup(of: StorageItem.self) { group in
-            for wt in worktrees {
+            var iterator = worktrees.makeIterator()
+            let maxConcurrency = 8
+            for _ in 0..<maxConcurrency {
+                guard let wt = iterator.next() else { break }
                 group.addTask {
                     await inspect(worktree: wt)
                 }
             }
             var collected: [StorageItem] = []
-            for await item in group {
+            while let item = await group.next() {
                 collected.append(item)
+                if let wt = iterator.next() {
+                    group.addTask {
+                        await inspect(worktree: wt)
+                    }
+                }
             }
             return collected.sorted {
                 if $0.allocatedBytes != $1.allocatedBytes { return $0.allocatedBytes > $1.allocatedBytes }

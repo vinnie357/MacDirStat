@@ -1031,4 +1031,24 @@ private func makeSparseFile(_ url: URL, apparent: Int) throws {
         let decoded = try JSONDecoder().decode([ProviderReport].self, from: Data(json.utf8))
         #expect(decoded == reports)
     }
+
+    @Test func processCommandRunnerDoesNotDeadlockAtHighConcurrency() async throws {
+        let runner = ProcessCommandRunner()
+        let count = 72
+        let exitCodes = try await withThrowingTaskGroup(of: Int32.self) { group in
+            for _ in 0..<count {
+                group.addTask {
+                    let res = try await runner.run(executable: "/usr/bin/true", arguments: [], environment: [:])
+                    return res.exitCode
+                }
+            }
+            var codes: [Int32] = []
+            for try await code in group {
+                codes.append(code)
+            }
+            return codes
+        }
+        #expect(exitCodes.count == count)
+        #expect(exitCodes.allSatisfy { $0 == 0 })
+    }
 }
