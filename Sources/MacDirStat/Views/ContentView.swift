@@ -213,15 +213,20 @@ struct ContentView: View {
                             root: root,
                             selectedNode: $state.selectedNode,
                             sizeMetric: appState.sizeMetric,
+                            treeRevision: appState.treeRevision,
                             onDrillDown: { node in appState.drillDown(to: node) },
                             onRequestTrash: { node in appState.requestTrash(for: node) },
                             classifyPath: { path in classifyDevCache(path: path) }
                         )
-                        .frame(minWidth: 240, idealWidth: 420)
+                        .frame(minWidth: 280, idealWidth: 460)
 
                         let inspected = appState.selectedNode ?? root
-                        DetailPanelView(
-                            node: inspected,
+                        ExtensionListView(
+                            summaries: appState.extensionSummaries,
+                            highlightedExtension: appState.highlightedExtension,
+                            onToggleHighlight: { key in appState.toggleHighlightedExtension(key) },
+                            onClearHighlight: { appState.clearHighlightedExtension() },
+                            selectedNode: inspected,
                             sizeMetric: appState.sizeMetric,
                             cacheKind: classifyDevCache(path: inspected.path),
                             onRequestTrash: { node in appState.requestTrash(for: node) }
@@ -249,6 +254,7 @@ struct ContentView: View {
                     root: root,
                     selectedNode: $state.selectedNode,
                     sizeMetric: appState.sizeMetric,
+                    treeRevision: appState.treeRevision,
                     onDrillDown: { node in appState.drillDown(to: node) },
                     onRequestTrash: { node in appState.requestTrash(for: node) },
                     classifyPath: { path in classifyDevCache(path: path) }
@@ -324,11 +330,17 @@ struct ContentView: View {
 
             TreemapView(
                 root: treemapRoot,
+                selectedNode: appState.selectedNode,
+                palette: appState.extensionPalette,
+                highlightedExtension: appState.highlightedExtension,
                 onSelect: { node in
                     appState.selectedNode = node
                 },
                 onDrillDown: { node in
                     appState.drillDown(to: node)
+                },
+                onRequestTrash: { node in
+                    appState.requestTrash(for: node)
                 },
                 sizeMetric: appState.sizeMetric
             )

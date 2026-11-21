@@ -1,16 +1,26 @@
+import AppKit
 import SwiftUI
 
 struct TreemapView: View {
     let root: FileNode
+    let selectedNode: FileNode?
+    let palette: ExtensionPaletteData
+    let highlightedExtension: String?
     let onSelect: (FileNode) -> Void
     let onDrillDown: (FileNode) -> Void
+    var onRequestTrash: ((FileNode) -> Void)? = nil
     let sizeMetric: SizeMetric
 
+    @Environment(\.displayScale) private var displayScale
+
     @State private var items: [TreemapItem] = []
+    @State private var rectByNodeID: [ObjectIdentifier: TreemapRect] = [:]
+    @State private var cushionImage: CGImage?
+    @State private var renderedSize: CGSize = .zero
     @State private var hoveredItemID: Int?
-    @State private var selectedItemID: Int?
     @State private var lastSize: CGSize = .zero
     @State private var layoutTask: Task<Void, Never>?
+    @State private var renderTask: Task<Void, Never>?
     @State private var zoomScale: CGFloat = 1.0
     @State private var panOffset: CGPoint = .zero
     @State private var showLabels: Bool = true
@@ -21,100 +31,119 @@ struct TreemapView: View {
         return items.first { $0.id == id }?.node
     }
 
+    private var selectedRect: TreemapRect? {
+        guard let selectedNode else { return nil }
+        return rectByNodeID[ObjectIdentifier(selectedNode)]
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-        GeometryReader { geometry in
-            ZStack {
-                // Base treemap — only redraws when items or selection change
-                TreemapBaseCanvas(
-                    items: items,
-                    selectedItemID: selectedItemID,
-                    zoomScale: zoomScale,
-                    panOffset: panOffset,
-                    showLabels: showLabels,
-                    sizeMetric: sizeMetric
-                )
+            GeometryReader { geometry in
+                ZStack {
+                    TreemapCushionCanvas(
+                        cushionImage: cushionImage,
+                        renderedSize: renderedSize,
+                        items: items,
+                        zoomScale: zoomScale,
+                        panOffset: panOffset,
+                        showLabels: showLabels,
+                        sizeMetric: sizeMetric
+                    )
 
-                // Lightweight hover overlay — redraws only the single highlight rect
-                TreemapHoverOverlay(
-                    items: items,
-                    hoveredItemID: hoveredItemID,
-                    zoomScale: zoomScale,
-                    panOffset: panOffset
-                )
-            }
-            .onContinuousHover { phase in
-                switch phase {
-                case .active(let location):
-                    hoveredItemID = hitTestID(at: screenToContent(location))
-                case .ended:
-                    hoveredItemID = nil
+                    TreemapOverlayCanvas(
+                        items: items,
+                        selectedRect: selectedRect,
+                        hoveredItemID: hoveredItemID,
+                        zoomScale: zoomScale,
+                        panOffset: panOffset
+                    )
                 }
-            }
-            .onTapGesture(count: 2) { location in
-                if let item = hitTestItem(at: screenToContent(location)),
-                   let target = drillDownTarget(for: item.node) {
-                    onDrillDown(target)
-                }
-            }
-            .onTapGesture(count: 1) { location in
-                if let item = hitTestItem(at: screenToContent(location)) {
-                    selectedItemID = item.id
-                    onSelect(item.node)
-                }
-            }
-            .contextMenu {
-                if let hoveredID = hoveredItemID,
-                   let item = items.first(where: { $0.id == hoveredID }) {
-                    Button("Reveal in Finder") {
-                        revealInFinder(node: item.node)
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let location):
+                        hoveredItemID = hitTestID(at: screenToContent(location))
+                    case .ended:
+                        hoveredItemID = nil
                     }
-                    Button("Copy Path") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(item.node.path, forType: .string)
+                }
+                .onTapGesture(count: 2) { location in
+                    if let item = hitTestItem(at: screenToContent(location)),
+                       let target = drillDownTarget(for: item.node) {
+                        onDrillDown(target)
                     }
-                    if let target = drillDownTarget(for: item.node) {
-                        Divider()
-                        Button("Drill Down into \(target.name)") {
-                            onDrillDown(target)
+                }
+                .onTapGesture(count: 1) { location in
+                    if let item = hitTestItem(at: screenToContent(location)) {
+                        onSelect(item.node)
+                    }
+                }
+                .contextMenu {
+                    if let targetNode = hoveredNode ?? selectedNode {
+                        Button("Reveal in Finder") {
+                            revealInFinder(node: targetNode)
+                        }
+                        Button("Copy Path") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(targetNode.path, forType: .string)
+                        }
+                        if let target = drillDownTarget(for: targetNode) {
+                            Divider()
+                            Button("Drill Down into \(target.name)") {
+                                onDrillDown(target)
+                            }
+                        }
+                        if let onRequestTrash {
+                            Divider()
+                            Button("Move to Trash…", role: .destructive) {
+                                onRequestTrash(targetNode)
+                            }
                         }
                     }
                 }
+                .overlay {
+                    ZoomPanOverlay(
+                        onZoom: { factor, center in
+                            performZoom(by: factor, centeredAt: center, viewSize: geometry.size)
+                        },
+                        onPanDelta: { dx, dy in
+                            panOffset.x += dx
+                            panOffset.y += dy
+                            clampPan(viewSize: geometry.size)
+                            suppressLabelsDuringInteraction()
+                        },
+                        onMiddleClick: { location in
+                            performZoom(by: 0.5, centeredAt: location, viewSize: geometry.size)
+                        }
+                    )
+                }
+                .onChange(of: geometry.size) { _, newSize in
+                    recomputeLayout(size: newSize)
+                }
+                .onAppear {
+                    recomputeLayout(size: geometry.size)
+                }
+                .onChange(of: root.id) {
+                    zoomScale = 1.0
+                    panOffset = .zero
+                    recomputeLayout(size: geometry.size)
+                }
+                .onChange(of: sizeMetric) {
+                    recomputeLayout(size: geometry.size)
+                }
+                .onChange(of: palette) {
+                    recomputeLayout(size: geometry.size)
+                }
+                .onChange(of: highlightedExtension) {
+                    rerenderCushionImage(size: geometry.size)
+                }
             }
-            .overlay {
-                ZoomPanOverlay(
-                    onZoom: { factor, center in
-                        performZoom(by: factor, centeredAt: center, viewSize: geometry.size)
-                    },
-                    onPanDelta: { dx, dy in
-                        panOffset.x += dx
-                        panOffset.y += dy
-                        clampPan(viewSize: geometry.size)
-                        suppressLabelsDuringInteraction()
-                    },
-                    onMiddleClick: { location in
-                        performZoom(by: 0.5, centeredAt: location, viewSize: geometry.size)
-                    }
-                )
-            }
-            .onChange(of: geometry.size) { _, newSize in
-                recomputeLayout(size: newSize)
-            }
-            .onAppear {
-                recomputeLayout(size: geometry.size)
-            }
-            .onChange(of: root.id) {
-                zoomScale = 1.0
-                panOffset = .zero
-                recomputeLayout(size: geometry.size)
-            }
-            .onChange(of: sizeMetric) {
-                recomputeLayout(size: geometry.size)
-            }
-        }
-        .background(.black)
+            .background(Color(red: 24.0 / 255.0, green: 25.0 / 255.0, blue: 30.0 / 255.0))
 
-        TreemapStatusBar(node: hoveredNode, sizeMetric: sizeMetric)
+            TreemapStatusBar(
+                node: hoveredNode ?? selectedNode,
+                sizeMetric: sizeMetric,
+                highlightedExtension: highlightedExtension
+            )
         }
         .focusedSceneValue(\.zoomInAction) {
             let center = CGPoint(x: lastSize.width / 2, y: lastSize.height / 2)
@@ -142,7 +171,6 @@ struct TreemapView: View {
         let newScale = max(1.0, min(oldScale * (1 + factor), 50.0))
         guard newScale != oldScale else { return }
 
-        // Keep the point under cursor fixed in screen space
         let contentPoint = CGPoint(
             x: (point.x - panOffset.x) / oldScale,
             y: (point.y - panOffset.y) / oldScale
@@ -177,13 +205,11 @@ struct TreemapView: View {
         hitTestItem(at: point)?.id
     }
 
-    /// Items are drawn in order, so the last one containing the point is the deepest one on top.
+    /// Items are stored in pre-order (parents before children), so the last matching item is the deepest leaf.
     private func hitTestItem(at point: CGPoint) -> TreemapItem? {
         items.last { $0.rect.contains(point: point) }
     }
 
-    /// Folders drill into themselves. Files, which cover most of the treemap, drill into the
-    /// folder that contains them, unless that folder is already the one shown.
     private func drillDownTarget(for node: FileNode) -> FileNode? {
         let target = node.isDirectory ? node : node.parent
         return target === root ? nil : target
@@ -194,29 +220,80 @@ struct TreemapView: View {
         lastSize = size
 
         let metric = sizeMetric
+        let activePalette = palette
+        let highlighted = highlightedExtension
+        let scale = max(1.0, min(2.0, displayScale))
+
         layoutTask?.cancel()
-        layoutTask = Task.detached { [root] in
-            let engine = TreemapLayoutEngine()
+        renderTask?.cancel()
+
+        layoutTask = Task.detached(priority: .userInitiated) { [root] in
             let bounds = TreemapRect(x: 0, y: 0, width: Double(size.width), height: Double(size.height))
-            let newItems = engine.layout(root: root, in: bounds, sizeMetric: metric)
+            let newItems = TreemapLayoutEngine().layout(
+                root: root,
+                in: bounds,
+                sizeMetric: metric,
+                palette: activePalette
+            )
+            var lookup: [ObjectIdentifier: TreemapRect] = [:]
+            lookup.reserveCapacity(newItems.count)
+            for item in newItems {
+                lookup[ObjectIdentifier(item.node)] = item.rect
+            }
+
+            guard !Task.isCancelled else { return }
+
+            let image = TreemapCushionRenderer().renderImage(
+                items: newItems,
+                size: size,
+                scale: scale,
+                highlightedExtension: highlighted
+            )
+
+            guard !Task.isCancelled else { return }
+
             await MainActor.run {
                 items = newItems
+                rectByNodeID = lookup
+                cushionImage = image
+                renderedSize = size
+            }
+        }
+    }
+
+    private func rerenderCushionImage(size: CGSize) {
+        let targetSize = size.width > 0 && size.height > 0 ? size : lastSize
+        guard targetSize.width > 0, targetSize.height > 0, !items.isEmpty else { return }
+
+        let currentItems = items
+        let highlighted = highlightedExtension
+        let scale = max(1.0, min(2.0, displayScale))
+
+        renderTask?.cancel()
+        renderTask = Task.detached(priority: .userInitiated) {
+            let image = TreemapCushionRenderer().renderImage(
+                items: currentItems,
+                size: targetSize,
+                scale: scale,
+                highlightedExtension: highlighted
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                cushionImage = image
+                renderedSize = targetSize
             }
         }
     }
 
     private func revealInFinder(node: FileNode) {
-        let path = node.path
-        NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "")
+        NSWorkspace.shared.selectFile(node.path, inFileViewerRootedAtPath: "")
     }
 }
 
-/// Heavy canvas that renders all treemap items with fills, borders, labels.
-/// Extracted as a separate view so SwiftUI skips re-rendering it when only
-/// the hovered item changes.
-private struct TreemapBaseCanvas: View {
+private struct TreemapCushionCanvas: View {
+    let cushionImage: CGImage?
+    let renderedSize: CGSize
     let items: [TreemapItem]
-    let selectedItemID: Int?
     let zoomScale: CGFloat
     let panOffset: CGPoint
     let showLabels: Bool
@@ -224,63 +301,82 @@ private struct TreemapBaseCanvas: View {
 
     var body: some View {
         Canvas { context, size in
-            let renderer = TreemapRenderer(
+            if let cushionImage {
+                let targetSize = renderedSize.width > 0 && renderedSize.height > 0 ? renderedSize : size
+                let imageRect = CGRect(
+                    x: panOffset.x,
+                    y: panOffset.y,
+                    width: targetSize.width * zoomScale,
+                    height: targetSize.height * zoomScale
+                )
+                context.draw(Image(decorative: cushionImage, scale: 1.0), in: imageRect)
+            }
+
+            let overlay = TreemapOverlayRenderer(
                 items: items,
+                selectedRect: nil,
                 hoveredItemID: nil,
-                selectedItemID: selectedItemID,
                 zoomScale: zoomScale,
                 panOffset: panOffset,
                 showLabels: showLabels,
                 sizeMetric: sizeMetric
             )
-            renderer.draw(in: &context, size: size)
+            overlay.drawLabels(in: &context, size: size)
         }
     }
 }
 
-/// Lightweight overlay that draws only the hover highlight rectangle.
-/// Re-renders on every hover change but only paints a single translucent rect.
-private struct TreemapHoverOverlay: View {
+private struct TreemapOverlayCanvas: View {
     let items: [TreemapItem]
+    let selectedRect: TreemapRect?
     let hoveredItemID: Int?
     let zoomScale: CGFloat
     let panOffset: CGPoint
 
     var body: some View {
         Canvas { context, _ in
-            guard let hoveredID = hoveredItemID,
-                  let item = items.first(where: { $0.id == hoveredID }) else { return }
-
-            let screenRect = CGRect(
-                x: panOffset.x + item.rect.x * zoomScale,
-                y: panOffset.y + item.rect.y * zoomScale,
-                width: item.rect.width * zoomScale,
-                height: item.rect.height * zoomScale
+            let overlay = TreemapOverlayRenderer(
+                items: items,
+                selectedRect: selectedRect,
+                hoveredItemID: hoveredItemID,
+                zoomScale: zoomScale,
+                panOffset: panOffset,
+                showLabels: false,
+                sizeMetric: .allocatedSize
             )
-            let path = Path(roundedRect: screenRect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 1)
-            context.fill(path, with: .color(.white.opacity(0.25)))
+            overlay.drawHighlights(in: &context)
         }
         .allowsHitTesting(false)
     }
 }
 
-/// Status bar showing hovered item path and size.
-/// Extracted as a separate view so changes only redraw this text, not the canvases.
 private struct TreemapStatusBar: View {
     let node: FileNode?
     let sizeMetric: SizeMetric
+    let highlightedExtension: String?
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 8) {
             if let node {
                 Text(node.path)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 12)
+                if !node.isDirectory {
+                    Text(ExtensionPalette.extensionKey(for: node.name))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
                 Text(ByteFormatter.string(from: node.size(for: sizeMetric)))
                     .monospacedDigit()
             } else {
                 Text(" ")
+            }
+
+            if let highlightedExtension {
+                Text("• Filter: \(highlightedExtension)")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
             }
         }
         .font(.caption)

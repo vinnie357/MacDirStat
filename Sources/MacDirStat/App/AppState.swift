@@ -74,11 +74,23 @@ final class AppState {
     var treemapRoot: FileNode?
     var selectedNode: FileNode?
     var breadcrumbs: [FileNode] = []
-    var sizeMetric: SizeMetric = .allocatedSize
+    var sizeMetric: SizeMetric = .allocatedSize {
+        didSet {
+            if oldValue != sizeMetric {
+                refreshExtensionPalette()
+            }
+        }
+    }
     var showInspector: Bool = true
     var activeTab: WorkspaceTab = .diskMap
     var diskMapLayout: DiskMapLayout = .winDirStat
     var treeRevision: Int = 0
+    var extensionPalette: ExtensionPaletteData = .empty
+    var highlightedExtension: String?
+
+    var extensionSummaries: [ExtensionSummary] {
+        extensionPalette.summaries
+    }
 
     // Provider and APFS volume state
     var volumeInfo: MacDirStatProviders.VolumeInfo?
@@ -107,6 +119,7 @@ final class AppState {
             treemapRoot = node
             selectedNode = node
             rebuildBreadcrumbs()
+            refreshExtensionPalette()
         }
     }
 
@@ -115,6 +128,7 @@ final class AppState {
             treemapRoot = node
             selectedNode = node
             rebuildBreadcrumbs()
+            refreshExtensionPalette()
         }
     }
 
@@ -124,6 +138,7 @@ final class AppState {
             treemapRoot = parent
             selectedNode = parent
             rebuildBreadcrumbs()
+            refreshExtensionPalette()
         }
     }
 
@@ -131,9 +146,11 @@ final class AppState {
         rootNode = root
         treemapRoot = root
         selectedNode = root
+        highlightedExtension = nil
         scanStatus = .completed
         treeRevision &+= 1
         rebuildBreadcrumbs()
+        refreshExtensionPalette()
     }
 
     func reset() {
@@ -142,6 +159,28 @@ final class AppState {
         treemapRoot = nil
         selectedNode = nil
         breadcrumbs = []
+        extensionPalette = .empty
+        highlightedExtension = nil
+    }
+
+    func toggleHighlightedExtension(_ extensionKey: String) {
+        highlightedExtension = (highlightedExtension == extensionKey) ? nil : extensionKey
+    }
+
+    func clearHighlightedExtension() {
+        highlightedExtension = nil
+    }
+
+    func refreshExtensionPalette() {
+        guard let target = treemapRoot ?? rootNode else {
+            extensionPalette = .empty
+            highlightedExtension = nil
+            return
+        }
+        extensionPalette = ExtensionPalette.build(root: target, sizeMetric: sizeMetric)
+        if let active = highlightedExtension, extensionPalette.colorByExtension[active] == nil {
+            highlightedExtension = nil
+        }
     }
 
     func requestTrash(for node: FileNode) {
@@ -192,6 +231,7 @@ final class AppState {
         }
         treeRevision &+= 1
         rebuildBreadcrumbs()
+        refreshExtensionPalette()
     }
 
     func report(for kind: ProviderKind) -> ProviderReport? {
